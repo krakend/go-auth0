@@ -1,11 +1,13 @@
 package auth0
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -326,4 +328,523 @@ type mockRoundTripper struct {
 func (m *mockRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	atomic.AddUint64(m.ops, 1)
 	return m.rt.RoundTrip(req)
+}
+
+// jwksTestServer serves the given keys and counts the downloads. While blocked is set,
+// each request signals entered and waits until unblock is called.
+type jwksTestServer struct {
+	*httptest.Server
+	downloads   atomic.Int32
+	blocked     atomic.Bool
+	failing     atomic.Bool
+	entered     chan struct{}
+	release     chan struct{}
+	releaseOnce sync.Once
+}
+
+// unblock lets the blocked requests, and every request after them, complete.
+func (s *jwksTestServer) unblock() {
+	s.releaseOnce.Do(func() { close(s.release) })
+}
+
+func newJWKSTestServer(t *testing.T, keys ...jose.JSONWebKey) *jwksTestServer {
+	t.Helper()
+	body, err := json.Marshal(JWKS{Keys: keys})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &jwksTestServer{
+		entered: make(chan struct{}, 8),
+		release: make(chan struct{}),
+	}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		s.downloads.Add(1)
+		if s.blocked.Load() {
+			select {
+			case s.entered <- struct{}{}:
+			default:
+			}
+			<-s.release
+		}
+		if s.failing.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(body)
+	}))
+	t.Cleanup(func() {
+		s.unblock()
+		s.Close()
+	})
+	return s
+}
+
+func TestJWKClient_GetKey_cachedKeyDoesNotWaitForDownload(t *testing.T) {
+	cached := genRSASSAJWK(jose.RS256, "cached")
+	ts := newJWKSTestServer(t, cached.Public())
+	client := NewJWKClient(JWKClientOptions{URI: ts.URL}, nil)
+
+	if _, err := getKey(t, client, "cached"); err != nil {
+		t.Fatalf("warming up the cache: %s", err)
+	}
+
+	ts.blocked.Store(true)
+	go client.GetKey("unknown") // fails once released: only the wait matters here
+	<-ts.entered
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.GetKey("cached")
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("unexpected error: %s", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the lookup of a cached key waited for the download of an unknown key")
+	}
+}
+
+func TestJWKClient_GetKey_concurrentLookupsShareDownload(t *testing.T) {
+	present := genRSASSAJWK(jose.RS256, "present")
+	ts := newJWKSTestServer(t, present.Public())
+	ts.blocked.Store(true)
+	client := NewJWKClient(JWKClientOptions{URI: ts.URL}, nil)
+
+	results := make(chan error, 2)
+	go func() {
+		_, err := client.GetKey("unknown-1")
+		results <- err
+	}()
+	<-ts.entered // the first download is in flight
+
+	go func() {
+		_, err := client.GetKey("unknown-2")
+		results <- err
+	}()
+	select {
+	case <-ts.entered:
+		t.Error("a concurrent lookup started a second download")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	ts.unblock()
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-results:
+			if err != ErrNoKeyFound {
+				t.Errorf("lookup #%d: have error %v, want %v", i, err, ErrNoKeyFound)
+			}
+		case <-time.After(deadlockTimeout):
+			t.Fatalf("lookup #%d did not return within %s: mu is probably never released", i, deadlockTimeout)
+		}
+	}
+}
+
+func TestJWKClient_GetKey_failedKeyCooldown(t *testing.T) {
+	present := genRSASSAJWK(jose.RS256, "present")
+	ts := newJWKSTestServer(t, present.Public())
+
+	now := time.Now()
+	client := NewJWKClientWithCacheAndCooldown(
+		JWKClientOptions{URI: ts.URL},
+		nil,
+		NewMemoryKeyCacher(time.Minute, 1),
+		10*time.Second,
+	)
+	client.misses.now = func() time.Time { return now }
+
+	for i, kid := range []string{"unknown-1", "unknown-2", "unknown-3"} {
+		if _, err := getKey(t, client, kid); err != ErrNoKeyFound {
+			t.Errorf("lookup #%d: have error %v, want %v", i, err, ErrNoKeyFound)
+		}
+	}
+	if have := ts.downloads.Load(); have != 1 {
+		t.Errorf("unknown keys during the cooldown: have %d downloads, want 1", have)
+	}
+
+	// a key published in the last downloaded set is found without downloading it again
+	if _, err := getKey(t, client, "present"); err != nil {
+		t.Errorf("key in the last downloaded set: unexpected error: %s", err)
+	}
+	if have := ts.downloads.Load(); have != 1 {
+		t.Errorf("key in the last downloaded set: have %d downloads, want 1", have)
+	}
+
+	now = now.Add(10 * time.Second)
+	if _, err := getKey(t, client, "unknown-4"); err != ErrNoKeyFound {
+		t.Errorf("after the cooldown: have error %v, want %v", err, ErrNoKeyFound)
+	}
+	if have := ts.downloads.Load(); have != 2 {
+		t.Errorf("after the cooldown: have %d downloads, want 2", have)
+	}
+}
+
+func TestJWKClient_GetKey_failedDownloadCooldown(t *testing.T) {
+	present := genRSASSAJWK(jose.RS256, "present")
+	ts := newJWKSTestServer(t, present.Public())
+	ts.failing.Store(true)
+
+	kc := &recordingKeyCacher{}
+	client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, kc, 10*time.Second)
+
+	if _, err := getKey(t, client, "present"); err != ErrInvalidContentType {
+		t.Errorf("failed download: have error %v, want %v", err, ErrInvalidContentType)
+	}
+
+	ts.failing.Store(false)
+	if _, err := getKey(t, client, "present"); err != ErrNoKeyFound {
+		t.Errorf("during the cooldown: have error %v, want %v", err, ErrNoKeyFound)
+	}
+	if have := ts.downloads.Load(); have != 1 {
+		t.Errorf("during the cooldown: have %d downloads, want 1", have)
+	}
+	if have := len(kc.addedSets); have != 0 {
+		t.Errorf("the cacher got %d key sets after a failed download, want none", have)
+	}
+}
+
+// TestJWKClient_GetKey_cacherGetsItsOwnKeys checks that a cacher modifying the keys it gets
+// does not change the set used by the other lookups.
+func TestJWKClient_GetKey_cacherGetsItsOwnKeys(t *testing.T) {
+	present := genRSASSAJWK(jose.RS256, "present")
+	ts := newJWKSTestServer(t, present.Public())
+	client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, clearingKeyCacher{}, 10*time.Second)
+
+	if _, err := getKey(t, client, "unknown"); err != ErrNoKeyFound {
+		t.Errorf("unknown key: have error %v, want %v", err, ErrNoKeyFound)
+	}
+	if _, err := getKey(t, client, "present"); err != nil {
+		t.Errorf("key in the downloaded set: unexpected error: %s", err)
+	}
+	if have := ts.downloads.Load(); have != 1 {
+		t.Errorf("have %d downloads, want 1", have)
+	}
+}
+
+// TestJWKClient_GetKey_cooldownDoesNotRenewCachedKeys checks that the lookups during the
+// cooldown do not add the set downloaded when it started to the cache again, which would
+// renew keys the provider may have removed since then.
+func TestJWKClient_GetKey_cooldownDoesNotRenewCachedKeys(t *testing.T) {
+	present := genRSASSAJWK(jose.RS256, "present")
+	ts := newJWKSTestServer(t, present.Public())
+	kc := NewMemoryKeyCacher(time.Minute, MaxCacheSizeNoCheck)
+	client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, kc, 10*time.Second)
+
+	if _, err := getKey(t, client, "unknown"); err != ErrNoKeyFound {
+		t.Errorf("unknown key: have error %v, want %v", err, ErrNoKeyFound)
+	}
+	entries := kc.(*memoryKeyCacher).entries
+	if _, ok := entries["present"]; !ok {
+		t.Fatal("the downloaded key is not in the cache")
+	}
+	delete(entries, "present")
+	for _, id := range []string{"unknown-2", "present"} {
+		getKey(t, client, id)
+	}
+	if _, ok := entries["present"]; ok {
+		t.Error("the lookups during the cooldown added the key to the cache")
+	}
+	if have := ts.downloads.Load(); have != 1 {
+		t.Errorf("have %d downloads, want 1", have)
+	}
+}
+
+func TestJWKClient_GetKey_cooldownWithKeyFinder(t *testing.T) {
+	present := genRSASSAJWK(jose.RS256, "present")
+	ts := newJWKSTestServer(t, present.Public())
+	kc := &findingKeyCacher{}
+	client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, kc, 10*time.Second)
+
+	if _, err := getKey(t, client, "unknown"); err != ErrNoKeyFound {
+		t.Errorf("unknown key: have error %v, want %v", err, ErrNoKeyFound)
+	}
+	if _, err := getKey(t, client, "unknown-2"); err != ErrNoKeyFound {
+		t.Errorf("unknown key during the cooldown: have error %v, want %v", err, ErrNoKeyFound)
+	}
+	key, err := getKey(t, client, "present")
+	if err != nil {
+		t.Fatalf("key in the downloaded set: unexpected error: %s", err)
+	}
+	if key.KeyID != "present" {
+		t.Errorf("have key %q, want %q", key.KeyID, "present")
+	}
+	if len(kc.addedSets) != 1 || kc.finds != 2 {
+		t.Errorf("have %d Add and %d Find calls, want 1 and 2", len(kc.addedSets), kc.finds)
+	}
+}
+
+// findingKeyCacher is a recordingKeyCacher that also implements KeyFinder.
+type findingKeyCacher struct {
+	recordingKeyCacher
+	finds int
+}
+
+func (f *findingKeyCacher) Find(keyID string, keys []jose.JSONWebKey) (*jose.JSONWebKey, error) {
+	f.finds++
+	for i := range keys {
+		if keys[i].KeyID == keyID {
+			return &keys[i], nil
+		}
+	}
+	return nil, ErrNoKeyFound
+}
+
+// recordingKeyCacher never caches the keys and records how many keys every Add call gets.
+type recordingKeyCacher struct {
+	addedSets []int
+}
+
+func (*recordingKeyCacher) Get(string) (*jose.JSONWebKey, error) { return nil, ErrNoKeyFound }
+
+func (r *recordingKeyCacher) Add(keyID string, keys []jose.JSONWebKey) (*jose.JSONWebKey, error) {
+	r.addedSets = append(r.addedSets, len(keys))
+	for i := range keys {
+		if keys[i].KeyID == keyID {
+			k := keys[i]
+			return &k, nil
+		}
+	}
+	return nil, ErrNoKeyFound
+}
+
+// clearingKeyCacher never caches the keys, and clears the keys it gets after looking for
+// the requested one.
+type clearingKeyCacher struct{}
+
+func (clearingKeyCacher) Get(string) (*jose.JSONWebKey, error) { return nil, ErrNoKeyFound }
+
+func (clearingKeyCacher) Add(keyID string, keys []jose.JSONWebKey) (*jose.JSONWebKey, error) {
+	var found *jose.JSONWebKey
+	for i := range keys {
+		if keys[i].KeyID == keyID {
+			k := keys[i]
+			found = &k
+		}
+		keys[i] = jose.JSONWebKey{}
+	}
+	if found == nil {
+		return nil, ErrNoKeyFound
+	}
+	return found, nil
+}
+
+// JWKClient stays comparable and JWKClientOptions keeps its fields, so code using them as
+// map keys or in unkeyed literals keeps compiling.
+var (
+	_ map[JWKClient]struct{}
+	_ = JWKClientOptions{"", nil}
+)
+
+func TestJWKClient_GetKey_noCooldown(t *testing.T) {
+	present := genRSASSAJWK(jose.RS256, "present")
+	ts := newJWKSTestServer(t, present.Public())
+	client := NewJWKClientWithCache(JWKClientOptions{URI: ts.URL}, nil, NewMemoryKeyCacher(time.Minute, 1))
+
+	for _, kid := range []string{"unknown-1", "unknown-2", "unknown-3"} {
+		getKey(t, client, kid) // every lookup fails: only the downloads matter here
+	}
+	if have := ts.downloads.Load(); have != 3 {
+		t.Errorf("have %d downloads, want 3", have)
+	}
+}
+
+type nilKeyCacher struct{}
+
+func (nilKeyCacher) Get(string) (*jose.JSONWebKey, error)                    { return nil, ErrNoKeyFound }
+func (nilKeyCacher) Add(string, []jose.JSONWebKey) (*jose.JSONWebKey, error) { return nil, nil }
+
+func TestJWKClient_GetKey_nilKeyFromCacher(t *testing.T) {
+	present := genRSASSAJWK(jose.RS256, "present")
+	ts := newJWKSTestServer(t, present.Public())
+	client := NewJWKClientWithCache(JWKClientOptions{URI: ts.URL}, nil, nilKeyCacher{})
+
+	if _, err := getKey(t, client, "unknown"); err != ErrNoKeyFound {
+		t.Errorf("have error %v, want %v", err, ErrNoKeyFound)
+	}
+}
+
+// deadlockTimeout is how long a lookup may take before the tests consider mu held forever.
+const deadlockTimeout = 5 * time.Second
+
+type getKeyResult struct {
+	key      jose.JSONWebKey
+	err      error
+	panicked interface{}
+}
+
+// getKeyWithin calls GetKey in another goroutine, recovering its panic, and fails the test
+// if it does not return within deadlockTimeout, as happens when mu is never released.
+func getKeyWithin(t *testing.T, client *JWKClient, ID string) getKeyResult {
+	t.Helper()
+	done := make(chan getKeyResult, 1)
+	go func() {
+		var r getKeyResult
+		defer func() {
+			r.panicked = recover()
+			done <- r
+		}()
+		r.key, r.err = client.GetKey(ID)
+	}()
+	select {
+	case r := <-done:
+		return r
+	case <-time.After(deadlockTimeout):
+		t.Fatalf("GetKey(%q) did not return within %s: mu is probably never released", ID, deadlockTimeout)
+		return getKeyResult{}
+	}
+}
+
+// getKey calls GetKey with getKeyWithin, failing the test if it panics, so a lock left held
+// by an earlier lookup fails the test within deadlockTimeout instead of hanging it.
+func getKey(t *testing.T, client *JWKClient, ID string) (jose.JSONWebKey, error) {
+	t.Helper()
+	r := getKeyWithin(t, client, ID)
+	if r.panicked != nil {
+		t.Fatalf("GetKey(%q) panicked: %v", ID, r.panicked)
+	}
+	return r.key, r.err
+}
+
+// TestJWKClient_GetKey_panicReleasesLock checks that a panic while looking up a key, in the
+// cacher or in the download, does not leave mu held, so the next lookups still complete.
+func TestJWKClient_GetKey_panicReleasesLock(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		panicOn  string
+		cooldown time.Duration
+		before   []string // lookups that must fail with ErrNoKeyFound before the panic
+	}{
+		{name: "in the cacher Get", panicOn: "Get"},
+		{name: "in the cacher Add", panicOn: "Add"},
+		{name: "in the cacher Find during the cooldown", panicOn: "Find", cooldown: 10 * time.Second, before: []string{"unknown"}},
+		{name: "in the download", panicOn: "download"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			present := genRSASSAJWK(jose.RS256, "present")
+			ts := newJWKSTestServer(t, present.Public())
+			opts := JWKClientOptions{URI: ts.URL}
+			if tc.panicOn == "download" {
+				opts.Client = &http.Client{Transport: &panickingRoundTripper{}}
+			}
+			client := NewJWKClientWithCacheAndCooldown(opts, nil, &panickingKeyCacher{panicOn: tc.panicOn}, tc.cooldown)
+
+			for _, id := range tc.before {
+				if r := getKeyWithin(t, client, id); r.err != ErrNoKeyFound || r.panicked != nil {
+					t.Fatalf("lookup of %q: have error %v and panic %v, want error %v and no panic", id, r.err, r.panicked, ErrNoKeyFound)
+				}
+			}
+			if r := getKeyWithin(t, client, "present"); r.panicked == nil {
+				t.Fatalf("have error %v and no panic, want a panic in %s", r.err, tc.panicOn)
+			}
+			r := getKeyWithin(t, client, "present")
+			if r.err != nil || r.panicked != nil {
+				t.Fatalf("lookup after the panic: have error %v and panic %v, want neither", r.err, r.panicked)
+			}
+			if r.key.KeyID != "present" {
+				t.Errorf("lookup after the panic: have key %q, want %q", r.key.KeyID, "present")
+			}
+		})
+	}
+}
+
+// TestJWKClient_GetKey_concurrentLookupsDoNotDeadlock runs lookups of cached, downloaded and
+// unknown keys from several goroutines while downloads fail and cooldowns start and end, and
+// checks that all of them complete.
+func TestJWKClient_GetKey_concurrentLookupsDoNotDeadlock(t *testing.T) {
+	present := genRSASSAJWK(jose.RS256, "present")
+	other := genRSASSAJWK(jose.RS256, "other")
+	ts := newJWKSTestServer(t, present.Public(), other.Public())
+	// a cache of one key, so the lookups keep evicting each other's keys
+	client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, NewMemoryKeyCacher(time.Minute, 1), time.Second)
+	var elapsed atomic.Int64
+	start := time.Now()
+	client.misses.now = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
+
+	const workers, lookups = 8, 100
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < lookups; i++ {
+				switch i % 10 {
+				case 0:
+					elapsed.Add(int64(time.Second)) // ends the current cooldown
+				case 5:
+					ts.failing.Store(!ts.failing.Load())
+				}
+				ids := []string{"present", "other", fmt.Sprintf("unknown-%d-%d", w, i)}
+				client.GetKey(ids[i%len(ids)]) // only completing matters here
+			}
+		}(w)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * deadlockTimeout):
+		t.Fatalf("the concurrent lookups did not complete within %s: mu is probably never released", 2*deadlockTimeout)
+	}
+}
+
+// panickingKeyCacher panics the first time the method named in panicOn is called. Otherwise
+// it never caches the keys and picks the requested one from the set it gets. Its methods are
+// called holding the client's mu, which guards panicked.
+type panickingKeyCacher struct {
+	panicOn  string
+	panicked bool
+}
+
+func (p *panickingKeyCacher) panicOnce(method string) {
+	if method == p.panicOn && !p.panicked {
+		p.panicked = true
+		panic("panickingKeyCacher." + method)
+	}
+}
+
+func (p *panickingKeyCacher) Get(string) (*jose.JSONWebKey, error) {
+	p.panicOnce("Get")
+	return nil, ErrNoKeyFound
+}
+
+func (p *panickingKeyCacher) Add(keyID string, keys []jose.JSONWebKey) (*jose.JSONWebKey, error) {
+	p.panicOnce("Add")
+	return pickKey(keyID, keys)
+}
+
+func (p *panickingKeyCacher) Find(keyID string, keys []jose.JSONWebKey) (*jose.JSONWebKey, error) {
+	p.panicOnce("Find")
+	return pickKey(keyID, keys)
+}
+
+func pickKey(keyID string, keys []jose.JSONWebKey) (*jose.JSONWebKey, error) {
+	for i := range keys {
+		if keys[i].KeyID == keyID {
+			k := keys[i]
+			return &k, nil
+		}
+	}
+	return nil, ErrNoKeyFound
+}
+
+// panickingRoundTripper panics on its first request and sends the rest with the default
+// transport.
+type panickingRoundTripper struct {
+	panicked atomic.Bool
+}
+
+func (p *panickingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if p.panicked.CompareAndSwap(false, true) {
+		panic("panickingRoundTripper.RoundTrip")
+	}
+	return http.DefaultTransport.RoundTrip(req)
 }

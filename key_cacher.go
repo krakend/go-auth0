@@ -22,6 +22,15 @@ type KeyCacher interface {
 	Add(keyID string, webKeys []jose.JSONWebKey) (*jose.JSONWebKey, error)
 }
 
+// KeyFinder is implemented by the KeyCachers that can pick a key from a set without adding
+// the set to the cache. During the cooldown of NewJWKClientWithCacheAndCooldown, the keys
+// missing from the cache are looked up with Find, so the set downloaded when the cooldown
+// started does not renew the cached keys. KeyCachers without it get Add instead. Find must
+// not modify webKeys, which are shared with the other lookups.
+type KeyFinder interface {
+	Find(keyID string, webKeys []jose.JSONWebKey) (*jose.JSONWebKey, error)
+}
+
 type memoryKeyCacher struct {
 	entries      map[string]keyCacherEntry
 	maxKeyAge    time.Duration
@@ -61,6 +70,21 @@ func (mkc *memoryKeyCacher) Get(keyID string) (*jose.JSONWebKey, error) {
 		return nil, ErrKeyExpired
 	}
 	return nil, ErrNoKeyFound
+}
+
+// Find returns the key with the given id from webKeys, picked as Add does, without adding
+// them to the cache.
+func (mkc *memoryKeyCacher) Find(keyID string, webKeys []jose.JSONWebKey) (*jose.JSONWebKey, error) {
+	var found *jose.JSONWebKey
+	for i := range webKeys {
+		if webKeys[i].KeyID == keyID {
+			found = &webKeys[i]
+		}
+	}
+	if found == nil || found.Key == nil {
+		return nil, ErrNoKeyFound
+	}
+	return found, nil
 }
 
 // Add adds a key into the cache and handles overflow
