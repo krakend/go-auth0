@@ -385,7 +385,7 @@ func TestJWKClient_GetKey_cachedKeyDoesNotWaitForDownload(t *testing.T) {
 	ts := newJWKSTestServer(t, cached.Public())
 	client := NewJWKClient(JWKClientOptions{URI: ts.URL}, nil)
 
-	if _, err := client.GetKey("cached"); err != nil {
+	if _, err := getKey(t, client, "cached"); err != nil {
 		t.Fatalf("warming up the cache: %s", err)
 	}
 
@@ -434,8 +434,13 @@ func TestJWKClient_GetKey_concurrentLookupsShareDownload(t *testing.T) {
 
 	ts.unblock()
 	for i := 0; i < 2; i++ {
-		if err := <-results; err != ErrNoKeyFound {
-			t.Errorf("lookup #%d: have error %v, want %v", i, err, ErrNoKeyFound)
+		select {
+		case err := <-results:
+			if err != ErrNoKeyFound {
+				t.Errorf("lookup #%d: have error %v, want %v", i, err, ErrNoKeyFound)
+			}
+		case <-time.After(deadlockTimeout):
+			t.Fatalf("lookup #%d did not return within %s: mu is probably never released", i, deadlockTimeout)
 		}
 	}
 }
@@ -454,7 +459,7 @@ func TestJWKClient_GetKey_failedKeyCooldown(t *testing.T) {
 	client.misses.now = func() time.Time { return now }
 
 	for i, kid := range []string{"unknown-1", "unknown-2", "unknown-3"} {
-		if _, err := client.GetKey(kid); err != ErrNoKeyFound {
+		if _, err := getKey(t, client, kid); err != ErrNoKeyFound {
 			t.Errorf("lookup #%d: have error %v, want %v", i, err, ErrNoKeyFound)
 		}
 	}
@@ -463,7 +468,7 @@ func TestJWKClient_GetKey_failedKeyCooldown(t *testing.T) {
 	}
 
 	// a key published in the last downloaded set is found without downloading it again
-	if _, err := client.GetKey("present"); err != nil {
+	if _, err := getKey(t, client, "present"); err != nil {
 		t.Errorf("key in the last downloaded set: unexpected error: %s", err)
 	}
 	if have := ts.downloads.Load(); have != 1 {
@@ -471,7 +476,7 @@ func TestJWKClient_GetKey_failedKeyCooldown(t *testing.T) {
 	}
 
 	now = now.Add(10 * time.Second)
-	if _, err := client.GetKey("unknown-4"); err != ErrNoKeyFound {
+	if _, err := getKey(t, client, "unknown-4"); err != ErrNoKeyFound {
 		t.Errorf("after the cooldown: have error %v, want %v", err, ErrNoKeyFound)
 	}
 	if have := ts.downloads.Load(); have != 2 {
@@ -487,12 +492,12 @@ func TestJWKClient_GetKey_failedDownloadCooldown(t *testing.T) {
 	kc := &recordingKeyCacher{}
 	client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, kc, 10*time.Second)
 
-	if _, err := client.GetKey("present"); err != ErrInvalidContentType {
+	if _, err := getKey(t, client, "present"); err != ErrInvalidContentType {
 		t.Errorf("failed download: have error %v, want %v", err, ErrInvalidContentType)
 	}
 
 	ts.failing.Store(false)
-	if _, err := client.GetKey("present"); err != ErrNoKeyFound {
+	if _, err := getKey(t, client, "present"); err != ErrNoKeyFound {
 		t.Errorf("during the cooldown: have error %v, want %v", err, ErrNoKeyFound)
 	}
 	if have := ts.downloads.Load(); have != 1 {
@@ -510,10 +515,10 @@ func TestJWKClient_GetKey_cacherGetsItsOwnKeys(t *testing.T) {
 	ts := newJWKSTestServer(t, present.Public())
 	client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, clearingKeyCacher{}, 10*time.Second)
 
-	if _, err := client.GetKey("unknown"); err != ErrNoKeyFound {
+	if _, err := getKey(t, client, "unknown"); err != ErrNoKeyFound {
 		t.Errorf("unknown key: have error %v, want %v", err, ErrNoKeyFound)
 	}
-	if _, err := client.GetKey("present"); err != nil {
+	if _, err := getKey(t, client, "present"); err != nil {
 		t.Errorf("key in the downloaded set: unexpected error: %s", err)
 	}
 	if have := ts.downloads.Load(); have != 1 {
@@ -530,7 +535,7 @@ func TestJWKClient_GetKey_cooldownDoesNotRenewCachedKeys(t *testing.T) {
 	kc := NewMemoryKeyCacher(time.Minute, MaxCacheSizeNoCheck)
 	client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, kc, 10*time.Second)
 
-	if _, err := client.GetKey("unknown"); err != ErrNoKeyFound {
+	if _, err := getKey(t, client, "unknown"); err != ErrNoKeyFound {
 		t.Errorf("unknown key: have error %v, want %v", err, ErrNoKeyFound)
 	}
 	entries := kc.(*memoryKeyCacher).entries
@@ -539,7 +544,7 @@ func TestJWKClient_GetKey_cooldownDoesNotRenewCachedKeys(t *testing.T) {
 	}
 	delete(entries, "present")
 	for _, id := range []string{"unknown-2", "present"} {
-		client.GetKey(id)
+		getKey(t, client, id)
 	}
 	if _, ok := entries["present"]; ok {
 		t.Error("the lookups during the cooldown added the key to the cache")
@@ -555,13 +560,13 @@ func TestJWKClient_GetKey_cooldownWithKeyFinder(t *testing.T) {
 	kc := &findingKeyCacher{}
 	client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, kc, 10*time.Second)
 
-	if _, err := client.GetKey("unknown"); err != ErrNoKeyFound {
+	if _, err := getKey(t, client, "unknown"); err != ErrNoKeyFound {
 		t.Errorf("unknown key: have error %v, want %v", err, ErrNoKeyFound)
 	}
-	if _, err := client.GetKey("unknown-2"); err != ErrNoKeyFound {
+	if _, err := getKey(t, client, "unknown-2"); err != ErrNoKeyFound {
 		t.Errorf("unknown key during the cooldown: have error %v, want %v", err, ErrNoKeyFound)
 	}
-	key, err := client.GetKey("present")
+	key, err := getKey(t, client, "present")
 	if err != nil {
 		t.Fatalf("key in the downloaded set: unexpected error: %s", err)
 	}
@@ -641,7 +646,7 @@ func TestJWKClient_GetKey_noCooldown(t *testing.T) {
 	client := NewJWKClientWithCache(JWKClientOptions{URI: ts.URL}, nil, NewMemoryKeyCacher(time.Minute, 1))
 
 	for _, kid := range []string{"unknown-1", "unknown-2", "unknown-3"} {
-		client.GetKey(kid) // every lookup fails: only the downloads matter here
+		getKey(t, client, kid) // every lookup fails: only the downloads matter here
 	}
 	if have := ts.downloads.Load(); have != 3 {
 		t.Errorf("have %d downloads, want 3", have)
@@ -658,7 +663,7 @@ func TestJWKClient_GetKey_nilKeyFromCacher(t *testing.T) {
 	ts := newJWKSTestServer(t, present.Public())
 	client := NewJWKClientWithCache(JWKClientOptions{URI: ts.URL}, nil, nilKeyCacher{})
 
-	if _, err := client.GetKey("unknown"); err != ErrNoKeyFound {
+	if _, err := getKey(t, client, "unknown"); err != ErrNoKeyFound {
 		t.Errorf("have error %v, want %v", err, ErrNoKeyFound)
 	}
 }
@@ -692,6 +697,17 @@ func getKeyWithin(t *testing.T, client *JWKClient, ID string) getKeyResult {
 		t.Fatalf("GetKey(%q) did not return within %s: mu is probably never released", ID, deadlockTimeout)
 		return getKeyResult{}
 	}
+}
+
+// getKey calls GetKey with getKeyWithin, failing the test if it panics, so a lock left held
+// by an earlier lookup fails the test within deadlockTimeout instead of hanging it.
+func getKey(t *testing.T, client *JWKClient, ID string) (jose.JSONWebKey, error) {
+	t.Helper()
+	r := getKeyWithin(t, client, ID)
+	if r.panicked != nil {
+		t.Fatalf("GetKey(%q) panicked: %v", ID, r.panicked)
+	}
+	return r.key, r.err
 }
 
 // TestJWKClient_GetKey_panicReleasesLock checks that a panic while looking up a key, in the

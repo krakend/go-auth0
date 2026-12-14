@@ -93,7 +93,7 @@ func NewJWKClientWithCacheAndCooldown(options JWKClientOptions, extractor Reques
 // wait for a download, and concurrent lookups share a single download. See
 // NewJWKClientWithCacheAndCooldown for the lookups that fail.
 func (j *JWKClient) GetKey(ID string) (jose.JSONWebKey, error) {
-	if key, found, err := j.lookUpWithoutDownload(ID); found {
+	if key, resolved, err := j.lookUpWithoutDownload(ID); resolved {
 		return key, err
 	}
 	keys, err := j.download()
@@ -101,10 +101,11 @@ func (j *JWKClient) GetKey(ID string) (jose.JSONWebKey, error) {
 }
 
 // lookUpWithoutDownload returns the key with the given ID from the cache or, during the
-// cooldown, from the set downloaded when it started. found is false when the key is not in
-// the cache and there is no cooldown, so the set must be downloaded. It takes mu, so it must
-// be called without holding it.
-func (j *JWKClient) lookUpWithoutDownload(ID string) (key jose.JSONWebKey, found bool, err error) {
+// cooldown, from the set downloaded when it started. resolved is true when the lookup was
+// answered without downloading, with the key or with an error; it is false when the key is
+// not in the cache and there is no cooldown, so the set must be downloaded. It takes mu, so
+// it must be called without holding it.
+func (j *JWKClient) lookUpWithoutDownload(ID string) (key jose.JSONWebKey, resolved bool, err error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
