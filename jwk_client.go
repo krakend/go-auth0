@@ -93,28 +93,46 @@ func NewJWKClientWithCacheAndCooldown(options JWKClientOptions, extractor Reques
 // wait for a download, and concurrent lookups share a single download. See
 // NewJWKClientWithCacheAndCooldown for the lookups that fail.
 func (j *JWKClient) GetKey(ID string) (jose.JSONWebKey, error) {
-	j.mu.Lock()
-	searchedKey, err := j.keyCacher.Get(ID)
-	if err == nil {
-		j.mu.Unlock()
-		return *searchedKey, nil
+	if key, resolved, err := j.lookUpWithoutDownload(ID); resolved {
+		return key, err
 	}
-	if j.misses.now().Before(j.misses.cooldownUntil) {
-		defer j.mu.Unlock()
-		if len(j.misses.cooldownKeys) == 0 {
-			return jose.JSONWebKey{}, ErrNoKeyFound
-		}
-		if finder, ok := j.keyCacher.(KeyFinder); ok {
-			return lookUp(ID, j.misses.cooldownKeys, finder.Find)
-		}
-		return lookUp(ID, copyKeys(j.misses.cooldownKeys), j.keyCacher.Add)
-	}
-	j.mu.Unlock()
-
 	keys, err := j.download()
+	return j.lookUpDownloaded(ID, keys, err)
+}
 
+// lookUpWithoutDownload returns the key with the given ID from the cache or, during the
+// cooldown, from the set downloaded when it started. resolved is true when the lookup was
+// answered without downloading, with the key or with an error; it is false when the key is
+// not in the cache and there is no cooldown, so the set must be downloaded. It takes mu, so
+// it must be called without holding it.
+func (j *JWKClient) lookUpWithoutDownload(ID string) (key jose.JSONWebKey, resolved bool, err error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+
+	if cached, cacheErr := j.keyCacher.Get(ID); cacheErr == nil {
+		return *cached, true, nil
+	}
+	if !j.misses.now().Before(j.misses.cooldownUntil) {
+		return jose.JSONWebKey{}, false, nil
+	}
+	if len(j.misses.cooldownKeys) == 0 {
+		return jose.JSONWebKey{}, true, ErrNoKeyFound
+	}
+	if finder, ok := j.keyCacher.(KeyFinder); ok {
+		key, err = lookUp(ID, j.misses.cooldownKeys, finder.Find)
+		return key, true, err
+	}
+	key, err = lookUp(ID, copyKeys(j.misses.cooldownKeys), j.keyCacher.Add)
+	return key, true, err
+}
+
+// lookUpDownloaded returns the key with the given ID from the result of the download,
+// adding the keys to the cache, and starts the cooldown if the lookup fails. It takes mu, so
+// it must be called without holding it.
+func (j *JWKClient) lookUpDownloaded(ID string, keys []jose.JSONWebKey, err error) (jose.JSONWebKey, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
 	if err != nil {
 		j.startCooldown(nil)
 		return jose.JSONWebKey{}, err
