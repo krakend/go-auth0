@@ -662,3 +662,173 @@ func TestJWKClient_GetKey_nilKeyFromCacher(t *testing.T) {
 		t.Errorf("have error %v, want %v", err, ErrNoKeyFound)
 	}
 }
+
+// deadlockTimeout is how long a lookup may take before the tests consider mu held forever.
+const deadlockTimeout = 5 * time.Second
+
+type getKeyResult struct {
+	key      jose.JSONWebKey
+	err      error
+	panicked interface{}
+}
+
+// getKeyWithin calls GetKey in another goroutine, recovering its panic, and fails the test
+// if it does not return within deadlockTimeout, as happens when mu is never released.
+func getKeyWithin(t *testing.T, client *JWKClient, ID string) getKeyResult {
+	t.Helper()
+	done := make(chan getKeyResult, 1)
+	go func() {
+		var r getKeyResult
+		defer func() {
+			r.panicked = recover()
+			done <- r
+		}()
+		r.key, r.err = client.GetKey(ID)
+	}()
+	select {
+	case r := <-done:
+		return r
+	case <-time.After(deadlockTimeout):
+		t.Fatalf("GetKey(%q) did not return within %s: mu is probably never released", ID, deadlockTimeout)
+		return getKeyResult{}
+	}
+}
+
+// TestJWKClient_GetKey_panicReleasesLock checks that a panic while looking up a key, in the
+// cacher or in the download, does not leave mu held, so the next lookups still complete.
+func TestJWKClient_GetKey_panicReleasesLock(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		panicOn  string
+		cooldown time.Duration
+		before   []string // lookups that must fail with ErrNoKeyFound before the panic
+	}{
+		{name: "in the cacher Get", panicOn: "Get"},
+		{name: "in the cacher Add", panicOn: "Add"},
+		{name: "in the cacher Find during the cooldown", panicOn: "Find", cooldown: 10 * time.Second, before: []string{"unknown"}},
+		{name: "in the download", panicOn: "download"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			present := genRSASSAJWK(jose.RS256, "present")
+			ts := newJWKSTestServer(t, present.Public())
+			opts := JWKClientOptions{URI: ts.URL}
+			if tc.panicOn == "download" {
+				opts.Client = &http.Client{Transport: &panickingRoundTripper{}}
+			}
+			client := NewJWKClientWithCacheAndCooldown(opts, nil, &panickingKeyCacher{panicOn: tc.panicOn}, tc.cooldown)
+
+			for _, id := range tc.before {
+				if r := getKeyWithin(t, client, id); r.err != ErrNoKeyFound || r.panicked != nil {
+					t.Fatalf("lookup of %q: have error %v and panic %v, want error %v and no panic", id, r.err, r.panicked, ErrNoKeyFound)
+				}
+			}
+			if r := getKeyWithin(t, client, "present"); r.panicked == nil {
+				t.Fatalf("have error %v and no panic, want a panic in %s", r.err, tc.panicOn)
+			}
+			r := getKeyWithin(t, client, "present")
+			if r.err != nil || r.panicked != nil {
+				t.Fatalf("lookup after the panic: have error %v and panic %v, want neither", r.err, r.panicked)
+			}
+			if r.key.KeyID != "present" {
+				t.Errorf("lookup after the panic: have key %q, want %q", r.key.KeyID, "present")
+			}
+		})
+	}
+}
+
+// TestJWKClient_GetKey_concurrentLookupsDoNotDeadlock runs lookups of cached, downloaded and
+// unknown keys from several goroutines while downloads fail and cooldowns start and end, and
+// checks that all of them complete.
+func TestJWKClient_GetKey_concurrentLookupsDoNotDeadlock(t *testing.T) {
+	present := genRSASSAJWK(jose.RS256, "present")
+	other := genRSASSAJWK(jose.RS256, "other")
+	ts := newJWKSTestServer(t, present.Public(), other.Public())
+	// a cache of one key, so the lookups keep evicting each other's keys
+	client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, NewMemoryKeyCacher(time.Minute, 1), time.Second)
+	var elapsed atomic.Int64
+	start := time.Now()
+	client.misses.now = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
+
+	const workers, lookups = 8, 100
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < lookups; i++ {
+				switch i % 10 {
+				case 0:
+					elapsed.Add(int64(time.Second)) // ends the current cooldown
+				case 5:
+					ts.failing.Store(!ts.failing.Load())
+				}
+				ids := []string{"present", "other", fmt.Sprintf("unknown-%d-%d", w, i)}
+				client.GetKey(ids[i%len(ids)]) // only completing matters here
+			}
+		}(w)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * deadlockTimeout):
+		t.Fatalf("the concurrent lookups did not complete within %s: mu is probably never released", 2*deadlockTimeout)
+	}
+}
+
+// panickingKeyCacher panics the first time the method named in panicOn is called. Otherwise
+// it never caches the keys and picks the requested one from the set it gets. Its methods are
+// called holding the client's mu, which guards panicked.
+type panickingKeyCacher struct {
+	panicOn  string
+	panicked bool
+}
+
+func (p *panickingKeyCacher) panicOnce(method string) {
+	if method == p.panicOn && !p.panicked {
+		p.panicked = true
+		panic("panickingKeyCacher." + method)
+	}
+}
+
+func (p *panickingKeyCacher) Get(string) (*jose.JSONWebKey, error) {
+	p.panicOnce("Get")
+	return nil, ErrNoKeyFound
+}
+
+func (p *panickingKeyCacher) Add(keyID string, keys []jose.JSONWebKey) (*jose.JSONWebKey, error) {
+	p.panicOnce("Add")
+	return pickKey(keyID, keys)
+}
+
+func (p *panickingKeyCacher) Find(keyID string, keys []jose.JSONWebKey) (*jose.JSONWebKey, error) {
+	p.panicOnce("Find")
+	return pickKey(keyID, keys)
+}
+
+func pickKey(keyID string, keys []jose.JSONWebKey) (*jose.JSONWebKey, error) {
+	for i := range keys {
+		if keys[i].KeyID == keyID {
+			k := keys[i]
+			return &k, nil
+		}
+	}
+	return nil, ErrNoKeyFound
+}
+
+// panickingRoundTripper panics on its first request and sends the rest with the default
+// transport.
+type panickingRoundTripper struct {
+	panicked atomic.Bool
+}
+
+func (p *panickingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if p.panicked.CompareAndSwap(false, true) {
+		panic("panickingRoundTripper.RoundTrip")
+	}
+	return http.DefaultTransport.RoundTrip(req)
+}
