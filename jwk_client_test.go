@@ -331,9 +331,11 @@ func (m *mockRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 // jwksTestServer serves the given keys and counts the downloads. While blocked is set,
-// each request signals entered and waits until unblock is called.
+// each request signals entered and waits until unblock is called, and then serves the keys
+// published when it arrived.
 type jwksTestServer struct {
 	*httptest.Server
+	body        atomic.Pointer[[]byte]
 	downloads   atomic.Int32
 	blocked     atomic.Bool
 	failing     atomic.Bool
@@ -347,18 +349,26 @@ func (s *jwksTestServer) unblock() {
 	s.releaseOnce.Do(func() { close(s.release) })
 }
 
-func newJWKSTestServer(t *testing.T, keys ...jose.JSONWebKey) *jwksTestServer {
+// publish makes the server serve keys from the next request on.
+func (s *jwksTestServer) publish(t *testing.T, keys ...jose.JSONWebKey) {
 	t.Helper()
 	body, err := json.Marshal(JWKS{Keys: keys})
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.body.Store(&body)
+}
+
+func newJWKSTestServer(t *testing.T, keys ...jose.JSONWebKey) *jwksTestServer {
+	t.Helper()
 	s := &jwksTestServer{
 		entered: make(chan struct{}, 8),
 		release: make(chan struct{}),
 	}
+	s.publish(t, keys...)
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		s.downloads.Add(1)
+		body := *s.body.Load()
 		if s.blocked.Load() {
 			select {
 			case s.entered <- struct{}{}:
@@ -442,6 +452,84 @@ func TestJWKClient_GetKey_concurrentLookupsShareDownload(t *testing.T) {
 		case <-time.After(deadlockTimeout):
 			t.Fatalf("lookup #%d did not return within %s: mu is probably never released", i, deadlockTimeout)
 		}
+	}
+}
+
+func TestJWKClient_GetKey_keyPublishedDuringJoinedDownload(t *testing.T) {
+	for _, cooldown := range []time.Duration{0, 10 * time.Second} {
+		t.Run(fmt.Sprintf("cooldown %s", cooldown), func(t *testing.T) {
+			present := genRSASSAJWK(jose.RS256, "present")
+			published := genRSASSAJWK(jose.RS256, "published")
+			ts := newJWKSTestServer(t, present.Public())
+			ts.blocked.Store(true)
+			client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, nil, cooldown)
+
+			go client.GetKey("unknown") // fails once released: only its download matters here
+			<-ts.entered                // the download serves the set without the new key
+
+			ts.publish(t, present.Public(), published.Public())
+			result := make(chan error, 1)
+			go func() {
+				_, err := client.GetKey("published")
+				result <- err
+			}()
+			select {
+			case <-ts.entered:
+				t.Fatal("the lookup did not join the download in flight")
+			case <-time.After(200 * time.Millisecond):
+			}
+
+			ts.unblock()
+			select {
+			case err := <-result:
+				if err != nil {
+					t.Errorf("key published during the download: unexpected error: %s", err)
+				}
+			case <-time.After(deadlockTimeout):
+				t.Fatalf("the lookup did not return within %s", deadlockTimeout)
+			}
+			if have := ts.downloads.Load(); have != 2 {
+				t.Errorf("have %d downloads, want 2", have)
+			}
+			if _, err := getKey(t, client, "published"); err != nil {
+				t.Errorf("next lookup: unexpected error: %s", err)
+			}
+		})
+	}
+}
+
+func TestJWKClient_GetKey_failedJoinedDownloadNotRepeated(t *testing.T) {
+	present := genRSASSAJWK(jose.RS256, "present")
+	ts := newJWKSTestServer(t, present.Public())
+	ts.failing.Store(true)
+	ts.blocked.Store(true)
+	client := NewJWKClient(JWKClientOptions{URI: ts.URL}, nil)
+
+	go client.GetKey("unknown") // fails once released: only its download matters here
+	<-ts.entered
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := client.GetKey("present")
+		result <- err
+	}()
+	select {
+	case <-ts.entered:
+		t.Fatal("the lookup did not join the download in flight")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	ts.unblock()
+	select {
+	case err := <-result:
+		if err != ErrInvalidContentType {
+			t.Errorf("have error %v, want %v", err, ErrInvalidContentType)
+		}
+	case <-time.After(deadlockTimeout):
+		t.Fatalf("the lookup did not return within %s", deadlockTimeout)
+	}
+	if have := ts.downloads.Load(); have != 1 {
+		t.Errorf("have %d downloads, want 1", have)
 	}
 }
 
