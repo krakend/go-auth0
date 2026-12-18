@@ -498,6 +498,40 @@ func TestJWKClient_GetKey_keyPublishedDuringJoinedDownload(t *testing.T) {
 	}
 }
 
+func TestJWKClient_GetKey_keyInJoinedDownloadNotRepeated(t *testing.T) {
+	present := genRSASSAJWK(jose.RS256, "present")
+	ts := newJWKSTestServer(t, present.Public())
+	ts.blocked.Store(true)
+	client := NewJWKClient(JWKClientOptions{URI: ts.URL}, nil)
+
+	go client.GetKey("unknown") // fails once released: only its download matters here
+	<-ts.entered
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := client.GetKey("present")
+		result <- err
+	}()
+	select {
+	case <-ts.entered:
+		t.Fatal("the lookup did not join the download in flight")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	ts.unblock()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Errorf("key in the joined download: unexpected error: %s", err)
+		}
+	case <-time.After(deadlockTimeout):
+		t.Fatalf("the lookup did not return within %s", deadlockTimeout)
+	}
+	if have := ts.downloads.Load(); have != 1 {
+		t.Errorf("have %d downloads, want 1", have)
+	}
+}
+
 func TestJWKClient_GetKey_failedJoinedDownloadNotRepeated(t *testing.T) {
 	present := genRSASSAJWK(jose.RS256, "present")
 	ts := newJWKSTestServer(t, present.Public())
