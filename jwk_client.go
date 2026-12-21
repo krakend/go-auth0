@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
@@ -41,7 +42,10 @@ type JWKClient struct {
 // missState holds what GetKey needs for the keys missing from the cache.
 type missState struct {
 	downloads singleflight.Group
-	cooldown  time.Duration
+	// started counts the downloads started, so a lookup knows whether the download it
+	// joined started before it.
+	started  atomic.Uint64
+	cooldown time.Duration
 	// cooldownKeys is the set downloaded when the cooldown started, only read; it is empty
 	// if the download failed.
 	cooldownKeys  []jose.JSONWebKey
@@ -90,14 +94,35 @@ func NewJWKClientWithCacheAndCooldown(options JWKClientOptions, extractor Reques
 
 // GetKey returns the key associated with the provided ID. Keys missing from the cache are
 // downloaded without holding the lock that guards the cache, so lookups of cached keys never
-// wait for a download, and concurrent lookups share a single download. See
-// NewJWKClientWithCacheAndCooldown for the lookups that fail.
+// wait for a download, and concurrent lookups share a single download. A lookup that joins
+// a successful download started before it downloads the set again if the key is not there,
+// so it does not miss a key published meanwhile. See NewJWKClientWithCacheAndCooldown for the lookups
+// that fail.
 func (j *JWKClient) GetKey(ID string) (jose.JSONWebKey, error) {
 	if key, resolved, err := j.lookUpWithoutDownload(ID); resolved {
 		return key, err
 	}
-	keys, err := j.download()
+	before := j.misses.started.Load()
+	keys, n, err := j.download()
+	if n <= before && err == nil {
+		// the download started before this lookup, so it may miss the keys published
+		// since then: download the set again if the key is not there
+		if key, found := j.lookUpWithoutCooldown(ID, keys); found {
+			return key, nil
+		}
+		keys, _, err = j.download()
+	}
 	return j.lookUpDownloaded(ID, keys, err)
+}
+
+// lookUpWithoutCooldown returns the key with the given ID from the downloaded keys, adding
+// them to the cache, without starting the cooldown when it is not there. It takes mu, so it
+// must be called without holding it.
+func (j *JWKClient) lookUpWithoutCooldown(ID string, keys []jose.JSONWebKey) (jose.JSONWebKey, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	key, err := lookUp(ID, copyKeys(keys), j.keyCacher.Add)
+	return key, err == nil
 }
 
 // lookUpWithoutDownload returns the key with the given ID from the cache or, during the
@@ -174,16 +199,23 @@ func (j *JWKClient) startCooldown(keys []jose.JSONWebKey) {
 }
 
 // download returns the keys of the JWK set, sharing a single download among the
-// concurrent callers. The returned slice is shared, so it must not be modified.
-func (j *JWKClient) download() ([]jose.JSONWebKey, error) {
-	v, err, _ := j.misses.downloads.Do(j.options.URI, func() (interface{}, error) {
-		return j.downloadKeys()
+// concurrent callers, and the number of the download, counted in the order they started.
+// The returned slice is shared, so it must not be modified.
+func (j *JWKClient) download() ([]jose.JSONWebKey, uint64, error) {
+	v, _, _ := j.misses.downloads.Do(j.options.URI, func() (interface{}, error) {
+		n := j.misses.started.Add(1)
+		keys, err := j.downloadKeys()
+		return downloadResult{keys: keys, n: n, err: err}, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	keys, _ := v.([]jose.JSONWebKey) // the function above always returns this type
-	return keys, nil
+	r, _ := v.(downloadResult) // the function above always returns this type
+	return r.keys, r.n, r.err
+}
+
+// downloadResult is the result of a download and its number.
+type downloadResult struct {
+	keys []jose.JSONWebKey
+	n    uint64
+	err  error
 }
 
 func (j *JWKClient) downloadKeys() ([]jose.JSONWebKey, error) {
