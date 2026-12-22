@@ -46,8 +46,8 @@ type missState struct {
 	// joined started before it.
 	started  atomic.Uint64
 	cooldown time.Duration
-	// cooldownKeys is the set downloaded when the cooldown started, only read; it is empty
-	// if the download failed.
+	// cooldownKeys is the last set downloaded, only read: the one that started the cooldown,
+	// or a later one downloaded during it. It is empty if that download failed.
 	cooldownKeys  []jose.JSONWebKey
 	cooldownUntil time.Time
 	now           func() time.Time
@@ -68,7 +68,7 @@ func NewJWKClientWithCache(options JWKClientOptions, extractor RequestTokenExtra
 
 // NewJWKClientWithCacheAndCooldown is like NewJWKClientWithCache, with a cooldown for the
 // failed lookups: after a lookup fails because the key is not in the downloaded set or the
-// download fails, the keys missing from the cache are looked up in that downloaded set,
+// download fails, the keys missing from the cache are looked up in the last downloaded set,
 // instead of downloading it again, for failedKeyCooldown. Zero disables it, so every lookup
 // of a key missing from the cache downloads the set. During the cooldown, the set is looked
 // up with KeyFinder.Find if keyCacher implements it, so the set does not renew the cached
@@ -168,8 +168,12 @@ func (j *JWKClient) lookUpDownloaded(ID string, keys []jose.JSONWebKey, err erro
 	key, err := lookUp(ID, copyKeys(keys), j.keyCacher.Add)
 	if err != nil {
 		j.startCooldown(keys)
+		return key, err
 	}
-	return key, err
+	// a set downloaded during the cooldown, ie: by a lookup that joined the failed download,
+	// is the one the rest of the cooldown looks up
+	j.misses.cooldownKeys = keys
+	return key, nil
 }
 
 // lookUp returns the key with the given ID that pick (the Add or Find of the cacher) returns

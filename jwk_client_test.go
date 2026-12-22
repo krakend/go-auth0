@@ -622,6 +622,70 @@ func TestJWKClient_GetKey_failedJoinedDownloadRepeatedOnce(t *testing.T) {
 	}
 }
 
+func TestJWKClient_GetKey_cooldownKeepsRepeatedDownload(t *testing.T) {
+	a, b := genRSASSAJWK(jose.RS256, "a"), genRSASSAJWK(jose.RS256, "b")
+	body, err := json.Marshal(JWKS{Keys: []jose.JSONWebKey{a.Public(), b.Public()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var downloads atomic.Int32
+	entered, release := make(chan struct{}, 8), make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		first := downloads.Add(1) == 1
+		entered <- struct{}{}
+		<-release
+		if first {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(body)
+	}))
+	defer ts.Close()
+	// the cacher keeps only the requested keys, so a must come from the cooldown set
+	cacher := NewMemoryKeyCacher(time.Minute, 10)
+	client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, cacher, 10*time.Second)
+
+	resultA := make(chan error, 1)
+	go func() {
+		_, err := client.GetKey("a")
+		resultA <- err
+	}()
+	<-entered
+	resultB := make(chan error, 1)
+	go func() {
+		_, err := client.GetKey("b")
+		resultB <- err
+	}()
+	time.Sleep(200 * time.Millisecond) // b joins the download in flight
+	release <- struct{}{}              // the first download fails and starts the cooldown
+	select {
+	case err := <-resultA:
+		if err != ErrInvalidContentType {
+			t.Errorf("a: have error %v, want %v", err, ErrInvalidContentType)
+		}
+	case <-time.After(deadlockTimeout):
+		t.Fatalf("a did not return within %s", deadlockTimeout)
+	}
+	<-entered // the provider is back for the repeated download
+	close(release)
+	select {
+	case err := <-resultB:
+		if err != nil {
+			t.Errorf("b: unexpected error: %s", err)
+		}
+	case <-time.After(deadlockTimeout):
+		t.Fatalf("b did not return within %s", deadlockTimeout)
+	}
+
+	if _, err := getKey(t, client, "a"); err != nil {
+		t.Errorf("a during the cooldown: unexpected error: %s", err)
+	}
+	if have := downloads.Load(); have != 2 {
+		t.Errorf("have %d downloads, want 2", have)
+	}
+}
+
 func TestJWKClient_GetKey_failedKeyCooldown(t *testing.T) {
 	present := genRSASSAJWK(jose.RS256, "present")
 	ts := newJWKSTestServer(t, present.Public())
