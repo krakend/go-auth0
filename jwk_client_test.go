@@ -331,8 +331,8 @@ func (m *mockRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 // jwksTestServer serves the given keys and counts the downloads. While blocked is set,
-// each request signals entered and waits until unblock is called, and then serves the keys
-// published when it arrived.
+// each request signals entered and waits until unblock is called, and then fails if failing
+// was set when it arrived, or serves the keys published when it arrived otherwise.
 type jwksTestServer struct {
 	*httptest.Server
 	body        atomic.Pointer[[]byte]
@@ -368,7 +368,7 @@ func newJWKSTestServer(t *testing.T, keys ...jose.JSONWebKey) *jwksTestServer {
 	s.publish(t, keys...)
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		s.downloads.Add(1)
-		body := *s.body.Load()
+		body, failing := *s.body.Load(), s.failing.Load()
 		if s.blocked.Load() {
 			select {
 			case s.entered <- struct{}{}:
@@ -376,7 +376,7 @@ func newJWKSTestServer(t *testing.T, keys ...jose.JSONWebKey) *jwksTestServer {
 			}
 			<-s.release
 		}
-		if s.failing.Load() {
+		if failing {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -532,38 +532,157 @@ func TestJWKClient_GetKey_keyInJoinedDownloadNotRepeated(t *testing.T) {
 	}
 }
 
-func TestJWKClient_GetKey_failedJoinedDownloadNotRepeated(t *testing.T) {
-	present := genRSASSAJWK(jose.RS256, "present")
-	ts := newJWKSTestServer(t, present.Public())
-	ts.failing.Store(true)
-	ts.blocked.Store(true)
+func TestJWKClient_GetKey_failedJoinedDownloadRepeated(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		recovered bool
+		want      error
+	}{
+		{name: "provider back during the download", recovered: true},
+		{name: "provider still down", want: ErrInvalidContentType},
+	} {
+		for _, cooldown := range []time.Duration{0, 10 * time.Second} {
+			t.Run(fmt.Sprintf("%s, cooldown %s", tc.name, cooldown), func(t *testing.T) {
+				present := genRSASSAJWK(jose.RS256, "present")
+				ts := newJWKSTestServer(t, present.Public())
+				ts.failing.Store(true)
+				ts.blocked.Store(true)
+				client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, nil, cooldown)
+
+				go client.GetKey("unknown") // fails once released: only its download matters here
+				<-ts.entered                // the download fails, as the provider was down when it arrived
+
+				result := make(chan error, 1)
+				go func() {
+					_, err := client.GetKey("present")
+					result <- err
+				}()
+				select {
+				case <-ts.entered:
+					t.Fatal("the lookup did not join the download in flight")
+				case <-time.After(200 * time.Millisecond):
+				}
+
+				ts.failing.Store(!tc.recovered)
+				ts.unblock()
+				select {
+				case err := <-result:
+					if err != tc.want {
+						t.Errorf("have error %v, want %v", err, tc.want)
+					}
+				case <-time.After(deadlockTimeout):
+					t.Fatalf("the lookup did not return within %s", deadlockTimeout)
+				}
+				if have := ts.downloads.Load(); have != 2 {
+					t.Errorf("have %d downloads, want 2", have)
+				}
+			})
+		}
+	}
+}
+
+func TestJWKClient_GetKey_failedJoinedDownloadRepeatedOnce(t *testing.T) {
+	entered, release := make(chan struct{}, 8), make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		entered <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ts.Close()
 	client := NewJWKClient(JWKClientOptions{URI: ts.URL}, nil)
 
 	go client.GetKey("unknown") // fails once released: only its download matters here
-	<-ts.entered
+	<-entered
 
-	result := make(chan error, 1)
-	go func() {
-		_, err := client.GetKey("present")
-		result <- err
-	}()
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, err := client.GetKey("present")
+			results <- err
+		}()
+	}
+	time.Sleep(200 * time.Millisecond) // both lookups join the download in flight
+	release <- struct{}{}              // the first download fails
+	<-entered                          // the repeated one is in flight
 	select {
-	case <-ts.entered:
-		t.Fatal("the lookup did not join the download in flight")
+	case <-entered:
+		t.Error("the joined lookups did not share the repeated download")
 	case <-time.After(200 * time.Millisecond):
 	}
+	close(release)
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-results:
+			if err != ErrInvalidContentType {
+				t.Errorf("lookup #%d: have error %v, want %v", i, err, ErrInvalidContentType)
+			}
+		case <-time.After(deadlockTimeout):
+			t.Fatalf("lookup #%d did not return within %s", i, deadlockTimeout)
+		}
+	}
+}
 
-	ts.unblock()
+func TestJWKClient_GetKey_cooldownKeepsRepeatedDownload(t *testing.T) {
+	a, b := genRSASSAJWK(jose.RS256, "a"), genRSASSAJWK(jose.RS256, "b")
+	body, err := json.Marshal(JWKS{Keys: []jose.JSONWebKey{a.Public(), b.Public()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var downloads atomic.Int32
+	entered, release := make(chan struct{}, 8), make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		first := downloads.Add(1) == 1
+		entered <- struct{}{}
+		<-release
+		if first {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(body)
+	}))
+	defer ts.Close()
+	// the cacher keeps only the requested keys, so a must come from the cooldown set
+	cacher := NewMemoryKeyCacher(time.Minute, 10)
+	client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, cacher, 10*time.Second)
+
+	resultA := make(chan error, 1)
+	go func() {
+		_, err := client.GetKey("a")
+		resultA <- err
+	}()
+	<-entered
+	resultB := make(chan error, 1)
+	go func() {
+		_, err := client.GetKey("b")
+		resultB <- err
+	}()
+	time.Sleep(200 * time.Millisecond) // b joins the download in flight
+	release <- struct{}{}              // the first download fails and starts the cooldown
 	select {
-	case err := <-result:
+	case err := <-resultA:
 		if err != ErrInvalidContentType {
-			t.Errorf("have error %v, want %v", err, ErrInvalidContentType)
+			t.Errorf("a: have error %v, want %v", err, ErrInvalidContentType)
 		}
 	case <-time.After(deadlockTimeout):
-		t.Fatalf("the lookup did not return within %s", deadlockTimeout)
+		t.Fatalf("a did not return within %s", deadlockTimeout)
 	}
-	if have := ts.downloads.Load(); have != 1 {
-		t.Errorf("have %d downloads, want 1", have)
+	<-entered // the provider is back for the repeated download
+	close(release)
+	select {
+	case err := <-resultB:
+		if err != nil {
+			t.Errorf("b: unexpected error: %s", err)
+		}
+	case <-time.After(deadlockTimeout):
+		t.Fatalf("b did not return within %s", deadlockTimeout)
+	}
+
+	if _, err := getKey(t, client, "a"); err != nil {
+		t.Errorf("a during the cooldown: unexpected error: %s", err)
+	}
+	if have := downloads.Load(); have != 2 {
+		t.Errorf("have %d downloads, want 2", have)
 	}
 }
 
