@@ -331,8 +331,8 @@ func (m *mockRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 // jwksTestServer serves the given keys and counts the downloads. While blocked is set,
-// each request signals entered and waits until unblock is called, and then serves the keys
-// published when it arrived.
+// each request signals entered and waits until unblock is called, and then fails if failing
+// was set when it arrived, or serves the keys published when it arrived otherwise.
 type jwksTestServer struct {
 	*httptest.Server
 	body        atomic.Pointer[[]byte]
@@ -577,6 +577,47 @@ func TestJWKClient_GetKey_failedJoinedDownloadRepeated(t *testing.T) {
 					t.Errorf("have %d downloads, want 2", have)
 				}
 			})
+		}
+	}
+}
+
+func TestJWKClient_GetKey_failedJoinedDownloadRepeatedOnce(t *testing.T) {
+	entered, release := make(chan struct{}, 8), make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		entered <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+	client := NewJWKClient(JWKClientOptions{URI: ts.URL}, nil)
+
+	go client.GetKey("unknown") // fails once released: only its download matters here
+	<-entered
+
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, err := client.GetKey("present")
+			results <- err
+		}()
+	}
+	time.Sleep(200 * time.Millisecond) // both lookups join the download in flight
+	release <- struct{}{}              // the first download fails
+	<-entered                          // the repeated one is in flight
+	select {
+	case <-entered:
+		t.Error("the joined lookups did not share the repeated download")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-results:
+			if err != ErrInvalidContentType {
+				t.Errorf("lookup #%d: have error %v, want %v", i, err, ErrInvalidContentType)
+			}
+		case <-time.After(deadlockTimeout):
+			t.Fatalf("lookup #%d did not return within %s", i, deadlockTimeout)
 		}
 	}
 }
