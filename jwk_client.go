@@ -95,20 +95,23 @@ func NewJWKClientWithCacheAndCooldown(options JWKClientOptions, extractor Reques
 // GetKey returns the key associated with the provided ID. Keys missing from the cache are
 // downloaded without holding the lock that guards the cache, so lookups of cached keys never
 // wait for a download, and concurrent lookups share a single download. A lookup that joins
-// a successful download started before it downloads the set again if the key is not there,
-// so it does not miss a key published meanwhile. See NewJWKClientWithCacheAndCooldown for the lookups
-// that fail.
+// a download started before it downloads the set again if that download failed or the key
+// is not there, so it does not miss a key published meanwhile or a provider that came back.
+// See NewJWKClientWithCacheAndCooldown for the lookups that fail.
 func (j *JWKClient) GetKey(ID string) (jose.JSONWebKey, error) {
 	if key, resolved, err := j.lookUpWithoutDownload(ID); resolved {
 		return key, err
 	}
 	before := j.misses.started.Load()
 	keys, n, err := j.download()
-	if n <= before && err == nil {
+	if n <= before {
 		// the download started before this lookup, so it may miss the keys published
-		// since then: download the set again if the key is not there
-		if key, found := j.lookUpWithoutCooldown(ID, keys); found {
-			return key, nil
+		// since then, or have failed before the provider came back: download the set
+		// again if it failed or the key is not there
+		if err == nil {
+			if key, found := j.lookUpWithoutCooldown(ID, keys); found {
+				return key, nil
+			}
 		}
 		keys, _, err = j.download()
 	}

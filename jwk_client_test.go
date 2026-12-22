@@ -368,7 +368,7 @@ func newJWKSTestServer(t *testing.T, keys ...jose.JSONWebKey) *jwksTestServer {
 	s.publish(t, keys...)
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		s.downloads.Add(1)
-		body := *s.body.Load()
+		body, failing := *s.body.Load(), s.failing.Load()
 		if s.blocked.Load() {
 			select {
 			case s.entered <- struct{}{}:
@@ -376,7 +376,7 @@ func newJWKSTestServer(t *testing.T, keys ...jose.JSONWebKey) *jwksTestServer {
 			}
 			<-s.release
 		}
-		if s.failing.Load() {
+		if failing {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -532,38 +532,52 @@ func TestJWKClient_GetKey_keyInJoinedDownloadNotRepeated(t *testing.T) {
 	}
 }
 
-func TestJWKClient_GetKey_failedJoinedDownloadNotRepeated(t *testing.T) {
-	present := genRSASSAJWK(jose.RS256, "present")
-	ts := newJWKSTestServer(t, present.Public())
-	ts.failing.Store(true)
-	ts.blocked.Store(true)
-	client := NewJWKClient(JWKClientOptions{URI: ts.URL}, nil)
+func TestJWKClient_GetKey_failedJoinedDownloadRepeated(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		recovered bool
+		want      error
+	}{
+		{name: "provider back during the download", recovered: true},
+		{name: "provider still down", want: ErrInvalidContentType},
+	} {
+		for _, cooldown := range []time.Duration{0, 10 * time.Second} {
+			t.Run(fmt.Sprintf("%s, cooldown %s", tc.name, cooldown), func(t *testing.T) {
+				present := genRSASSAJWK(jose.RS256, "present")
+				ts := newJWKSTestServer(t, present.Public())
+				ts.failing.Store(true)
+				ts.blocked.Store(true)
+				client := NewJWKClientWithCacheAndCooldown(JWKClientOptions{URI: ts.URL}, nil, nil, cooldown)
 
-	go client.GetKey("unknown") // fails once released: only its download matters here
-	<-ts.entered
+				go client.GetKey("unknown") // fails once released: only its download matters here
+				<-ts.entered                // the download fails, as the provider was down when it arrived
 
-	result := make(chan error, 1)
-	go func() {
-		_, err := client.GetKey("present")
-		result <- err
-	}()
-	select {
-	case <-ts.entered:
-		t.Fatal("the lookup did not join the download in flight")
-	case <-time.After(200 * time.Millisecond):
-	}
+				result := make(chan error, 1)
+				go func() {
+					_, err := client.GetKey("present")
+					result <- err
+				}()
+				select {
+				case <-ts.entered:
+					t.Fatal("the lookup did not join the download in flight")
+				case <-time.After(200 * time.Millisecond):
+				}
 
-	ts.unblock()
-	select {
-	case err := <-result:
-		if err != ErrInvalidContentType {
-			t.Errorf("have error %v, want %v", err, ErrInvalidContentType)
+				ts.failing.Store(!tc.recovered)
+				ts.unblock()
+				select {
+				case err := <-result:
+					if err != tc.want {
+						t.Errorf("have error %v, want %v", err, tc.want)
+					}
+				case <-time.After(deadlockTimeout):
+					t.Fatalf("the lookup did not return within %s", deadlockTimeout)
+				}
+				if have := ts.downloads.Load(); have != 2 {
+					t.Errorf("have %d downloads, want 2", have)
+				}
+			})
 		}
-	case <-time.After(deadlockTimeout):
-		t.Fatalf("the lookup did not return within %s", deadlockTimeout)
-	}
-	if have := ts.downloads.Load(); have != 1 {
-		t.Errorf("have %d downloads, want 1", have)
 	}
 }
 
